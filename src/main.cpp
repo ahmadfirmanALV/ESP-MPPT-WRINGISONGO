@@ -12,6 +12,7 @@ SemaphoreHandle_t g_mppt_mutex = nullptr;
 
 TaskHandle_t hTaskMPPT       = nullptr;
 TaskHandle_t hTaskMPPTDecoder = nullptr;
+TaskHandle_t hTaskMPPTWriter  = nullptr;
 TaskHandle_t hTaskWiFi       = nullptr;
 TaskHandle_t hTaskThingSpeak = nullptr;
 TaskHandle_t hTaskMQTT       = nullptr;
@@ -43,6 +44,12 @@ void setup() {
         #endif
         for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
     }
+    if (!setupMPPTSettings()) {
+        #if ENABLE_SERIAL_DEBUG
+        Serial.println("[SYSTEM FATAL] Could not allocate MPPT settings queues/mutex.");
+        #endif
+        for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
     if (!setupMPPTSerial()) {
         #if ENABLE_SERIAL_DEBUG
         Serial.println("[SYSTEM FATAL] MPPT UART frame queue could not be initialized.");
@@ -51,7 +58,7 @@ void setup() {
     }
 
     #if ENABLE_SERIAL_DEBUG
-    Serial.println("\n[EASUN] ESP32-S3 display-bus telemetry sniffer");
+    Serial.println("\n[EASUN] ESP32-S3 display-bus MQTT gateway");
     #endif
 
     setupSystemWatchdog();
@@ -69,6 +76,12 @@ void setup() {
     const bool mpptStarted = decoderStarted && createPinnedTask(
         TaskMPPTReader, "Task_MPPTReader", STACK_MPPT_READER,
         PRIORITY_MPPT_READER, &hTaskMPPT, CORE_SENSORS);
+
+    if (mpptStarted) {
+        createPinnedTask(
+            TaskMPPTWriter, "Task_MPPTWriter", STACK_MPPT_WRITER,
+            PRIORITY_MPPT_WRITER, &hTaskMPPTWriter, CORE_SENSORS);
+    }
 
     createPinnedTask(
         TaskSystemWatchdog, "Task_Watchdog", STACK_WATCHDOG,
@@ -92,7 +105,7 @@ void setup() {
 
     #if ENABLE_SERIAL_DEBUG
     if (mpptStarted) {
-        Serial.println("[SYSTEM] UART reader and MPPT decoder started; Wi-Fi setup runs independently.");
+        Serial.println("[SYSTEM] UART reader, MPPT decoder, and setting writer started; Wi-Fi setup runs independently.");
     } else {
         Serial.println("[SYSTEM ERROR] MPPT reader/decoder task startup failed; telemetry will be unavailable.");
     }

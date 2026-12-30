@@ -1,19 +1,88 @@
 #include "mqtt_mgr.h"
+#include "mppt_settings.h"
 #include "system_watchdog.h"
+#include <stdio.h>
+#include <string.h>
 
 static WiFiClient   s_mqtt_wifi_client;
 static PubSubClient s_mqtt_client(s_mqtt_wifi_client);
 
 void mqttCallback(char *topic, byte *payload, unsigned int length) {
+    if (topic == nullptr || strcmp(topic, MQTT_TOPIC_COMMAND) != 0) return;
+
+    char commandText[24]{};
+    const size_t copyLength = length < sizeof(commandText) - 1 ? length : sizeof(commandText) - 1;
+    memcpy(commandText, payload, copyLength);
+    commandText[copyLength] = '\0';
+
     #if ENABLE_SERIAL_DEBUG
-    char msg[128];
-    size_t copy_len = (length < sizeof(msg) - 1) ? length : (sizeof(msg) - 1);
-    memcpy(msg, payload, copy_len);
-    msg[copy_len] = '\0';
-    Serial.printf("[MQTT RX] Topic: %s | Payload: %s\n", topic, msg);
+    Serial.printf("[MQTT RX] Topic: %s | Payload: %s\n", topic, commandText);
     #endif
 
-    // Reserved compartment for future remote actions (e.g. restart, toggle load, calibrate)
+    uint32_t commandId = 0;
+    char error[80]{};
+    if (!enqueueMPPTWriteCommand(reinterpret_cast<const char *>(payload), length,
+                                 &commandId, error, sizeof(error))) {
+        MPPTWriteResult rejected{};
+        strncpy(rejected.status, "rejected", sizeof(rejected.status) - 1);
+        strncpy(rejected.detail, error, sizeof(rejected.detail) - 1);
+        strncpy(rejected.payload, commandText, sizeof(rejected.payload) - 1);
+        queueMPPTWriteResult(&rejected);
+        #if ENABLE_SERIAL_DEBUG
+        Serial.printf("[MQTT COMMAND] Rejected: %s\n", error);
+        #endif
+        return;
+    }
+
+    #if ENABLE_SERIAL_DEBUG
+    Serial.printf("[MQTT COMMAND] Queued id=%lu payload=%s\n",
+                  static_cast<unsigned long>(commandId), commandText);
+    #endif
+}
+
+static void publishMPPTWriteResult(const MPPTWriteResult &result) {
+    StaticJsonDocument<384> doc;
+    doc["command_id"] = result.command_id;
+    doc["payload"] = result.payload;
+    doc["setting_id"] = result.setting_id;
+    doc["wire_value"] = result.wire_value;
+    doc["status"] = result.status;
+    doc["detail"] = result.detail;
+    if (result.tx_frame_length > 0) {
+        char frameHex[MPPT_SET_FRAME_LENGTH * 3 + 1]{};
+        size_t pos = 0;
+        for (uint8_t i = 0; i < result.tx_frame_length && pos + 3 < sizeof(frameHex); ++i) {
+            const int written = snprintf(frameHex + pos, sizeof(frameHex) - pos,
+                                         i == 0 ? "%02X" : " %02X", result.tx_frame[i]);
+            if (written <= 0) break;
+            pos += static_cast<size_t>(written);
+        }
+        doc["frame_hex"] = frameHex;
+    }
+    char jsonBuffer[512];
+    serializeJson(doc, jsonBuffer, sizeof(jsonBuffer));
+    s_mqtt_client.publish(MQTT_TOPIC_COMMAND_RESULT, jsonBuffer, false);
+}
+
+static void publishMPPTSettings(const MPPTSettingsSnapshot &settings) {
+    StaticJsonDocument<320> doc;
+    doc["valid"] = settings.valid;
+    doc["revision"] = settings.revision;
+    doc["updated_ms"] = settings.updated_ms;
+    doc["system_voltage_raw"] = settings.raw[0];
+    doc["battery_type_raw"] = settings.raw[1];
+    doc["equ_raw"] = settings.raw[2];
+    doc["bst_raw"] = settings.raw[3];
+    doc["fld_raw"] = settings.raw[4];
+    doc["bst_r_raw"] = settings.raw[5];
+    doc["lrv_raw"] = settings.raw[6];
+    doc["ldv_raw"] = settings.raw[7];
+    doc["load_mode_raw"] = settings.raw[8];
+    JsonArray raw = doc.createNestedArray("raw");
+    for (uint8_t value : settings.raw) raw.add(value);
+    char jsonBuffer[384];
+    serializeJson(doc, jsonBuffer, sizeof(jsonBuffer));
+    s_mqtt_client.publish(MQTT_TOPIC_SETTINGS, jsonBuffer, true);
 }
 
 void setupMQTT() {
@@ -72,6 +141,7 @@ void TaskMQTT(void *pvParameters) {
 
     MPPTData_t data{};
     uint32_t last_publish_ms = 0;
+    uint32_t last_settings_revision = 0;
     bool wdt_registered = subscribeTaskWatchdog("MQTT");
 
     for (;;) {
@@ -82,6 +152,23 @@ void TaskMQTT(void *pvParameters) {
                 reconnectMQTT();
             } else {
                 s_mqtt_client.loop();
+
+                MPPTWriteResult writeResult{};
+                while (takeMPPTWriteResult(&writeResult, 0)) {
+                    publishMPPTWriteResult(writeResult);
+                    #if ENABLE_SERIAL_DEBUG
+                    Serial.printf("[MQTT TX] Command %lu: %s (%s)\n",
+                                  static_cast<unsigned long>(writeResult.command_id),
+                                  writeResult.status, writeResult.detail);
+                    #endif
+                }
+
+                MPPTSettingsSnapshot settings{};
+                if (getMPPTSettingsSnapshot(&settings) && settings.valid &&
+                    settings.revision != last_settings_revision) {
+                    last_settings_revision = settings.revision;
+                    publishMPPTSettings(settings);
+                }
 
                 uint32_t now = millis();
                 if (now - last_publish_ms >= MQTT_PUBLISH_INTERVAL_MS) {
@@ -119,7 +206,7 @@ void TaskMQTT(void *pvParameters) {
             }
         }
         #else
-        // MQTT is disabled in config.h ("disiapin aja")
+        // MQTT is disabled in config.h.
         // Just yield and sleep longer
         vTaskDelay(pdMS_TO_TICKS(10000));
         continue;

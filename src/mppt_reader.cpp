@@ -1,4 +1,5 @@
 #include "mppt_reader.h"
+#include "mppt_settings.h"
 #include "system_watchdog.h"
 #include <freertos/queue.h>
 #include <string.h>
@@ -20,6 +21,7 @@ struct QueuedMPPTFrame {
 };
 
 QueueHandle_t s_mppt_frame_queue = nullptr;
+QueueHandle_t s_mppt_write_windows = nullptr;
 
 bool validateTransportFrame(const uint8_t *frame, size_t length) {
     if (frame == nullptr || length < 5 || length > RX_BUFFER_SIZE) return false;
@@ -77,19 +79,26 @@ void logRawFrame(const uint8_t *frame, size_t length, uint32_t statusFrameCount)
 
 bool setupMPPTSerial() {
     s_mppt_frame_queue = xQueueCreate(MPPT_FRAME_QUEUE_LENGTH, sizeof(QueuedMPPTFrame));
-    if (s_mppt_frame_queue == nullptr) {
+    s_mppt_write_windows = xQueueCreate(1, sizeof(uint32_t));
+    if (s_mppt_frame_queue == nullptr || s_mppt_write_windows == nullptr) {
         #if ENABLE_SERIAL_DEBUG
-        Serial.println("[MPPT ERROR] Could not allocate frame queue.");
+        Serial.println("[MPPT ERROR] Could not allocate frame or write-window queue.");
         #endif
         return false;
     }
 
-    // Passive monitor: only RX is wired. Keep the ESP32 TX line disconnected.
     SerialMPPT.begin(MPPT_BAUD_RATE, SERIAL_8N1, MPPT_RX_PIN, MPPT_TX_PIN);
+    #if MPPT_TX_PIN >= 0
+    // EASUN display TX and ESP TX share the controller RX line. Keep the ESP
+    // output open-drain and add the 10K series resistor described by the
+    // protocol reference. TX remains physically unused while MPPT_TX_PIN is -1.
+    pinMode(MPPT_TX_PIN, OUTPUT_OPEN_DRAIN);
+    digitalWrite(MPPT_TX_PIN, HIGH); // open-drain release / UART idle
+    #endif
 
     #if ENABLE_SERIAL_DEBUG
-    Serial.printf("[MPPT] Listening on UART%d RX GPIO%d at %d baud, 8N1 (TX unused)\n",
-                  MPPT_UART_NUM, MPPT_RX_PIN, MPPT_BAUD_RATE);
+    Serial.printf("[MPPT] UART%d RX GPIO%d TX GPIO%d at %d baud, 8N1\n",
+                  MPPT_UART_NUM, MPPT_RX_PIN, MPPT_TX_PIN, MPPT_BAUD_RATE);
     #endif
     return true;
 }
@@ -233,9 +242,40 @@ void TaskMPPTDecoder(void *pvParameters) {
             continue;
         }
 
-        // This task owns protocol interpretation. Other frame types can be
-        // added here without changing UART capture and frame assembly.
-        if (queued.bytes[2] != STATUS_FRAME_TYPE) continue;
+        // Configuration response frames carry the latest nine-setting block.
+        // Log them intact so a later hardware capture can confirm field offsets
+        // and enum bytes before TX is enabled.
+        if (queued.bytes[2] == 0x02) {
+            if (updateMPPTSettingsFromConfigFrame(queued.bytes, queued.length)) {
+                const uint32_t received_ms = millis();
+                if (s_mppt_write_windows != nullptr) {
+                    xQueueOverwrite(s_mppt_write_windows, &received_ms);
+                }
+                #if ENABLE_SERIAL_DEBUG
+                Serial.print("[MPPT CONFIG RAW]");
+                for (uint8_t i = 0; i < queued.length; ++i) Serial.printf(" %02X", queued.bytes[i]);
+                Serial.println();
+                #endif
+            } else {
+                #if ENABLE_SERIAL_DEBUG
+                Serial.print("[MPPT CONFIG UNMAPPED]");
+                for (uint8_t i = 0; i < queued.length; ++i) Serial.printf(" %02X", queued.bytes[i]);
+                Serial.println();
+                #endif
+            }
+            continue;
+        }
+
+        // This task owns protocol interpretation. Other frame types are logged
+        // as raw data but do not affect telemetry or the setting cache.
+        if (queued.bytes[2] != STATUS_FRAME_TYPE) {
+            #if ENABLE_SERIAL_DEBUG
+            Serial.print("[MPPT FRAME RAW]");
+            for (uint8_t i = 0; i < queued.length; ++i) Serial.printf(" %02X", queued.bytes[i]);
+            Serial.println();
+            #endif
+            continue;
+        }
 
         ++status_frames_seen;
         logRawFrame(queued.bytes, queued.length, status_frames_seen);
@@ -264,6 +304,121 @@ void TaskMPPTDecoder(void *pvParameters) {
                           static_cast<unsigned long>(local_data.packet_count),
                           static_cast<unsigned long>(local_data.dropped_frames));
         }
+        #endif
+    }
+}
+
+void TaskMPPTWriter(void *pvParameters) {
+    (void)pvParameters;
+    #if ENABLE_SERIAL_DEBUG
+    Serial.println("[Task_MPPTWriter] Started on Core " + String(xPortGetCoreID()));
+    #endif
+    bool wdt_registered = subscribeTaskWatchdog("MPPT writer");
+
+    MPPTWriteCommand command{};
+    MPPTSettingsSnapshot settings{};
+    for (;;) {
+        feedTaskWatchdog(&wdt_registered);
+        if (!takeMPPTWriteCommand(&command, pdMS_TO_TICKS(250))) continue;
+
+        MPPTWriteResult result{};
+        result.command_id = command.command_id;
+        result.setting_id = command.setting_id;
+        result.wire_value = command.wire_value;
+        strncpy(result.payload, command.payload, sizeof(result.payload) - 1);
+
+        bool haveSettings = getMPPTSettingsSnapshot(&settings) && settings.valid;
+        const uint32_t configWaitStarted = millis();
+        while (!haveSettings &&
+               static_cast<uint32_t>(millis() - configWaitStarted) < MPPT_WRITE_WINDOW_TIMEOUT_MS) {
+            feedTaskWatchdog(&wdt_registered);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            haveSettings = getMPPTSettingsSnapshot(&settings) && settings.valid;
+        }
+        if (!haveSettings) {
+            strncpy(result.status, "rejected", sizeof(result.status) - 1);
+            strncpy(result.detail, "no config response seen; cannot preserve other settings", sizeof(result.detail) - 1);
+            queueMPPTWriteResult(&result);
+            continue;
+        }
+
+        uint8_t frame[MPPT_SET_FRAME_LENGTH]{};
+        char build_error[64]{};
+        if (!buildMPPTSettingFrame(&settings, &command, frame, sizeof(frame), build_error, sizeof(build_error))) {
+            strncpy(result.status, "rejected", sizeof(result.status) - 1);
+            strncpy(result.detail, build_error, sizeof(result.detail) - 1);
+            queueMPPTWriteResult(&result);
+            continue;
+        }
+        memcpy(result.tx_frame, frame, sizeof(frame));
+        result.tx_frame_length = sizeof(frame);
+
+        #if MPPT_WRITE_DRY_RUN || !ENABLE_MPPT_WRITE || MPPT_TX_PIN < 0
+        strncpy(result.status, "dry_run", sizeof(result.status) - 1);
+        #if MPPT_TX_PIN < 0
+        strncpy(result.detail, "frame prepared; TX GPIO is not configured", sizeof(result.detail) - 1);
+        #elif !ENABLE_MPPT_WRITE
+        strncpy(result.detail, "frame prepared; ENABLE_MPPT_WRITE is false", sizeof(result.detail) - 1);
+        #else
+        strncpy(result.detail, "frame prepared; MPPT_WRITE_DRY_RUN is true", sizeof(result.detail) - 1);
+        #endif
+        queueMPPTWriteResult(&result);
+        #else
+        uint32_t window_ms = 0;
+        bool fresh_window = false;
+        const uint32_t wait_started = millis();
+        while (static_cast<uint32_t>(millis() - wait_started) < MPPT_WRITE_WINDOW_TIMEOUT_MS) {
+            if (xQueueReceive(s_mppt_write_windows, &window_ms, pdMS_TO_TICKS(100)) == pdTRUE &&
+                static_cast<uint32_t>(millis() - window_ms) <= MPPT_WRITE_WINDOW_MAX_AGE_MS) {
+                fresh_window = true;
+                break;
+            }
+            feedTaskWatchdog(&wdt_registered);
+        }
+        if (!fresh_window) {
+            strncpy(result.status, "rejected", sizeof(result.status) - 1);
+            strncpy(result.detail, "no fresh config response window; nothing transmitted", sizeof(result.detail) - 1);
+            queueMPPTWriteResult(&result);
+            continue;
+        }
+
+        // Use the just-observed configuration block so changing one parameter
+        // leaves every other field exactly as the MPPT reported it.
+        if (!getMPPTSettingsSnapshot(&settings) || !settings.valid ||
+            !buildMPPTSettingFrame(&settings, &command, frame, sizeof(frame), build_error, sizeof(build_error))) {
+            strncpy(result.status, "rejected", sizeof(result.status) - 1);
+            strncpy(result.detail, "could not build frame from fresh config", sizeof(result.detail) - 1);
+            queueMPPTWriteResult(&result);
+            continue;
+        }
+        const uint32_t base_revision = settings.revision;
+        memcpy(result.tx_frame, frame, sizeof(frame));
+        SerialMPPT.write(frame, sizeof(frame));
+        SerialMPPT.flush();
+        strncpy(result.status, "sent", sizeof(result.status) - 1);
+        strncpy(result.detail, "frame sent; checking config readback", sizeof(result.detail) - 1);
+
+        const uint32_t sent_ms = millis();
+        bool confirmed = false;
+        const uint8_t raw_index = mpptSettingRawIndex(command.setting_id);
+        while (static_cast<uint32_t>(millis() - sent_ms) < MPPT_WRITE_CONFIRM_TIMEOUT_MS) {
+            MPPTSettingsSnapshot readback{};
+            if (getMPPTSettingsSnapshot(&readback) && readback.valid && readback.revision > base_revision &&
+                raw_index < MPPT_CONFIG_FIELD_COUNT && readback.raw[raw_index] == command.wire_value) {
+                confirmed = true;
+                break;
+            }
+            feedTaskWatchdog(&wdt_registered);
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (confirmed) {
+            strncpy(result.status, "confirmed", sizeof(result.status) - 1);
+            strncpy(result.detail, "matching setting observed in config readback", sizeof(result.detail) - 1);
+        } else {
+            strncpy(result.status, "timeout", sizeof(result.status) - 1);
+            strncpy(result.detail, "frame sent but matching config readback was not observed", sizeof(result.detail) - 1);
+        }
+        queueMPPTWriteResult(&result);
         #endif
     }
 }
